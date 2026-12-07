@@ -34,6 +34,11 @@
     .s-DONE     { background: #475569; }
     .s-FAILED   { background: #dc2626; }
     .s-REJECTED { background: #be123c; }
+    .r-SENDING     { background: #2563eb; }
+    .r-PENDING     { background: #ca8a04; }
+    .r-INTERRUPTED { background: #dc2626; }
+    .r-MISMATCH    { background: #ea580c; }
+    .r-SIGNED      { background: #16a34a; }
     .meter { display: grid; grid-template-columns: 140px 1fr auto; gap: 10px; align-items: center; margin: 6px 0; }
     .bar { height: 14px; background: #e8ecf1; border-radius: 999px; overflow: hidden; }
     .bar > i { display: block; height: 100%; background: #2563eb; }
@@ -104,6 +109,32 @@
       </tbody>
     </table>
   </section>
+
+  <section class="card">
+    <h2>接收方核对签收（凭签收编号，浏览器只提交字节数与 SHA-256）</h2>
+    <form class="row" id="ack-form" onsubmit="return submitAck(event)">
+      <label>签收编号
+        <select name="receipt_id" id="ack-receipt" required style="min-width:230px"></select>
+      </label>
+      <label>本地保存的录像
+        <input name="local_file" id="ack-file" type="file" required style="min-width:220px">
+      </label>
+      <button type="submit" id="ack-btn">计算摘要并核对签收</button>
+      <span class="hint" id="ack-hint">编号在下方表格；热盘回收后本班次编号仍可签收。</span>
+    </form>
+    <p class="hint" id="ack-result"></p>
+    <table style="margin-top:10px">
+      <thead>
+      <tr>
+        <th>签收编号</th><th>工单 / 录像</th><th>传输状态</th><th>已发 / 正本字节</th>
+        <th>核对次数</th><th>最近提交（字节 / SHA-256）</th><th>说明</th>
+      </tr>
+      </thead>
+      <tbody id="receipts-body">
+        <tr><td colspan="7" class="hint">暂无下载</td></tr>
+      </tbody>
+    </table>
+  </section>
 </main>
 
 <script>
@@ -122,7 +153,6 @@ async function refresh() {
   let snap;
   try { snap = await (await fetch('/api/status')).json(); }
   catch (e) { return; }
-
   meter('reserved-fill', 'reserved-bar', 'reserved-text', snap.reserved, snap.quota);
   meter('actual-fill', 'actual-bar', 'actual-text', snap.hot_actual_used, snap.quota);
 
@@ -142,7 +172,7 @@ async function refresh() {
     let dl = '-';
     if (j.state === 'OPEN') {
       dl = `<form class="dl" onsubmit="event.preventDefault();
-              const r=this.elements.rate.value; window.location.href='/jobs/${j.id}/download?rate='+r;">
+              startDownload('${j.id}', this.elements.rate.value);">
             <input name="rate" type="number" min="0" step="1024" value="0" title="字节/秒，0 为不限">
             <button type="submit">下载</button></form>`;
     }
@@ -157,9 +187,101 @@ async function refresh() {
       <td>${dl}</td>
       <td>${note}</td></tr>`;
   }).join('');
+  renderReceipts(snap.receipts || []);
 }
 refresh();
 setInterval(refresh, 2000);
+
+const RECEIPT_LABELS = {
+  SENDING: '传输中', PENDING: '待签收', INTERRUPTED: '传输中断',
+  MISMATCH: '文件不符', SIGNED: '已签收',
+};
+
+// 每次下载先向服务端申请独立签收编号，再带编号拉正文；并发/重试编号互不相同。
+async function startDownload(jobId, rate) {
+  let resp;
+  try {
+    resp = await fetch(`/jobs/${jobId}/receipts`, {method: 'POST'});
+  } catch (e) { alert('申请签收编号失败：' + e); return; }
+  if (!resp.ok) { alert('无法发起下载：' + (await resp.text())); return; }
+  const receipt = await resp.json();
+  // 浏览器直接导航到下载链接会保存文件，页面本身不跳转。
+  window.location.href = `/jobs/${jobId}/download?rate=${encodeURIComponent(rate)}`
+    + `&receipt=${encodeURIComponent(receipt.id)}`;
+}
+
+function renderReceipts(receipts) {
+  const body = document.getElementById('receipts-body');
+  if (!receipts.length) {
+    body.innerHTML = '<tr><td colspan="7" class="hint">暂无下载</td></tr>';
+  } else {
+    body.innerHTML = receipts.slice().reverse().map(r => {
+      const ack = r.ack_digest
+        ? `${Number(r.ack_size).toLocaleString('zh-CN')} B<br><code style="font-size:11px">${esc(r.ack_digest.slice(0, 16))}…</code>`
+        : '-';
+      return `<tr>
+        <td><code>${esc(r.id)}</code></td>
+        <td><code style="font-size:11px">${esc(r.job_id)}</code><br>${esc(r.filename)}</td>
+        <td><span class="badge r-${r.state}">${RECEIPT_LABELS[r.state] || r.state}</span></td>
+        <td>${Number(r.bytes_sent).toLocaleString('zh-CN')} / ${Number(r.size).toLocaleString('zh-CN')}</td>
+        <td>${r.checks}</td>
+        <td>${ack}</td>
+        <td>${r.error ? esc(r.error) : ''}</td></tr>`;
+    }).join('');
+  }
+
+  // 同步签收下拉：保留当前选择，避免 2 秒轮询打断选好的编号。
+  const sel = document.getElementById('ack-receipt');
+  const keep = sel.value;
+  sel.innerHTML = receipts.slice().reverse().map(r => {
+    const label = r.id + '（' + (RECEIPT_LABELS[r.state] || r.state) + ' · ' + r.filename + '）';
+    return `<option value="${esc(r.id)}">${esc(label)}</option>`;
+  }).join('');
+  if (keep && receipts.some(r => r.id === keep)) sel.value = keep;
+}
+
+async function sha256Hex(buf) {
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function submitAck(ev) {
+  ev.preventDefault();
+  const receiptId = document.getElementById('ack-receipt').value;
+  const fileInput = document.getElementById('ack-file');
+  const result = document.getElementById('ack-result');
+  const btn = document.getElementById('ack-btn');
+  const file = fileInput.files[0];
+  if (!receiptId || !file) return false;
+  btn.disabled = true;
+  result.style.color = '#55606e';
+  result.textContent = '正在本地计算 SHA-256…（文件不会上传，仅提交字节数与摘要）';
+  try {
+    const buf = await file.arrayBuffer();
+    const digest = await sha256Hex(buf);
+    const resp = await fetch(`/receipts/${encodeURIComponent(receiptId)}/ack`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({size: String(file.size), sha256: digest}),
+    });
+    const data = await resp.json();
+    if (resp.ok) {
+      result.style.color = '#166534';
+      result.textContent = `✅ 编号 ${receiptId} 已签收：字节数 ${file.size}、SHA-256 与服务端正本一致。`;
+    } else {
+      result.style.color = '#b91c1c';
+      result.textContent = `⚠ ${data.error}（编号状态：${RECEIPT_LABELS[data.receipt.state] || data.receipt.state}），可重新选文件再核对。`;
+    }
+    refresh();
+  } catch (e) {
+    result.style.color = '#b91c1c';
+    result.textContent = '核对请求失败：' + e;
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
+}
 </script>
 </body>
 </html>
