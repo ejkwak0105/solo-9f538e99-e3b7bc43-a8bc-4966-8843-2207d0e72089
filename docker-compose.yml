@@ -1,0 +1,34 @@
+services:
+  forensic:
+    build: .
+    image: forensic-download:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      # 冷盘：命名卷，只读挂载；首次为空时由 entrypoint 从镜像内预置归档。
+      - cold_archive:/cold:ro
+      # 热盘：命名卷，可写。应用启动即视为新班次，会清空遗留副本。
+      - hot_disk:/hot
+    environment:
+      COLD_DIR: /cold
+      HOT_DIR: /hot
+      SECRET_KEY: change-me-in-production
+    restart: unless-stopped
+
+  # 自测：docker compose run --rm selfcheck
+  # 独立容器、独立热盘卷；冷盘共享只读卷，不依赖 forensic 服务。
+  selfcheck:
+    build: .
+    image: forensic-download:latest
+    command: ["python", "-I", "tests/selfcheck.py"]
+    volumes:
+      - cold_archive:/cold:ro
+      - hot_disk_test:/hot
+    environment:
+      COLD_DIR: /cold
+      HOT_DIR: /hot
+
+volumes:
+  cold_archive:
+  hot_disk:
+  hot_disk_test:

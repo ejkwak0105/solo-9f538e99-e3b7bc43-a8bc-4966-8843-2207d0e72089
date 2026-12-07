@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>园区监控取证下载台</title>
+  <style>
+    :root { --line: #d7dce3; --bg: #f5f7fa; --ink: #1f2733; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+           background: var(--bg); color: var(--ink); }
+    header { background: #1f3a5f; color: #fff; padding: 14px 24px; }
+    header h1 { margin: 0; font-size: 18px; }
+    main { max-width: 1180px; margin: 20px auto; padding: 0 16px; display: grid; gap: 16px; }
+    .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+    .card h2 { margin: 0 0 12px; font-size: 15px; color: #1f3a5f; }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+    label { display: grid; gap: 4px; font-size: 12px; color: #55606e; }
+    input, select { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; min-width: 160px; }
+    button { padding: 8px 16px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    .hint { color: #6b7685; font-size: 12px; }
+    .flash { border: 1px solid #f1b0b7; background: #fdecee; color: #9b1c2c;
+             padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { color: #55606e; font-weight: 600; white-space: nowrap; }
+    code { background: #eef1f5; padding: 1px 5px; border-radius: 4px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; color: #fff; white-space: nowrap; }
+    .s-QUEUED   { background: #8a94a3; }
+    .s-COPYING  { background: #d97706; }
+    .s-OPEN     { background: #16a34a; }
+    .s-EXPIRING { background: #ca8a04; }
+    .s-DONE     { background: #475569; }
+    .s-FAILED   { background: #dc2626; }
+    .s-REJECTED { background: #be123c; }
+    .meter { display: grid; grid-template-columns: 140px 1fr auto; gap: 10px; align-items: center; margin: 6px 0; }
+    .bar { height: 14px; background: #e8ecf1; border-radius: 999px; overflow: hidden; }
+    .bar > i { display: block; height: 100%; background: #2563eb; }
+    .bar.warn > i { background: #dc2626; }
+    .dl input { min-width: 110px; width: 130px; }
+    .dl form { display: inline-flex; gap: 6px; align-items: center; }
+    .dl button { padding: 5px 10px; font-size: 12px; }
+    .warn-text { color: #b91c1c; font-weight: 600; }
+  </style>
+</head>
+<body>
+<header><h1>园区监控取证下载台 · 只读冷盘 → 热盘配额调度</h1></header>
+<main>
+  {% if flash_error %}<div class="flash">⚠ {{ flash_error }}</div>{% endif %}
+  {% if request.args.get('created') %}<div class="flash" style="border-color:#a7d3b6;background:#eafaf0;color:#166534">
+    工单 <code>{{ request.args.get('created') }}</code> 已受理，排队/复制中。</div>{% endif %}
+
+  <section class="card">
+    <h2>热盘配额</h2>
+    <div class="meter">
+      <span>已预留（逻辑）</span>
+      <div class="bar" id="reserved-bar"><i id="reserved-fill" style="width:0%"></i></div>
+      <span id="reserved-text">-</span>
+    </div>
+    <div class="meter">
+      <span>实占磁盘（含残片）</span>
+      <div class="bar" id="actual-bar"><i id="actual-fill" style="width:0%"></i></div>
+      <span id="actual-text">-</span>
+    </div>
+    <form method="post" action="/quota" class="row" style="margin-top:10px">
+      <label>热盘配额（字节）<input name="quota_bytes" type="number" min="0" step="1"
+             value="{{ snap.quota }}" required></label>
+      <button type="submit">设定配额</button>
+      <span class="hint">已预留/实占超过配额会显示红色，且不会再启动新的复制。</span>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>冷盘录像（只读归档）与下单</h2>
+    <form method="post" action="/jobs" class="row">
+      <label>选择录像
+        <select name="filename" required>
+          {% for f in snap.files %}
+          <option value="{{ f.name }}">{{ f.name }}（{{ f.size }} 字节）</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>开放时长（秒）<input name="duration" type="number" min="1" step="1" value="300" required></label>
+      <label style="display:flex;align-items:center;gap:6px;min-width:0">
+        <input type="checkbox" name="fault" style="min-width:0"> 模拟读盘中断（复制过半报错）
+      </label>
+      <button type="submit">提交工单</button>
+    </form>
+    <p class="hint">单份录像 &gt; 整个配额会直接退回；配额暂时不够则排队等前面的单释放。</p>
+  </section>
+
+  <section class="card">
+    <h2>工单（每 2 秒自动刷新）</h2>
+    <table>
+      <thead>
+      <tr>
+        <th>工单号</th><th>录像 / 大小</th><th>状态</th><th>等待→开放</th>
+        <th>开放倒计时 / 在途下载</th><th>下载（可限速）</th><th>备注</th>
+      </tr>
+      </thead>
+      <tbody id="jobs-body">
+        <tr><td colspan="7" class="hint">加载中…</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const fmt = (n) => n == null ? '-' : Number(n).toLocaleString('zh-CN') + ' B';
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => (
+  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function meter(fillId, barId, textId, used, quota) {
+  const pct = quota > 0 ? Math.min(100, used / quota * 100) : 0;
+  document.getElementById(fillId).style.width = pct + '%';
+  document.getElementById(barId).classList.toggle('warn', used > quota);
+  document.getElementById(textId).textContent = fmt(used) + ' / ' + fmt(quota);
+}
+
+async function refresh() {
+  let snap;
+  try { snap = await (await fetch('/api/status')).json(); }
+  catch (e) { return; }
+
+  meter('reserved-fill', 'reserved-bar', 'reserved-text', snap.reserved, snap.quota);
+  meter('actual-fill', 'actual-bar', 'actual-text', snap.hot_actual_used, snap.quota);
+
+  const body = document.getElementById('jobs-body');
+  if (!snap.jobs.length) {
+    body.innerHTML = '<tr><td colspan="7" class="hint">暂无工单</td></tr>';
+    return;
+  }
+  body.innerHTML = snap.jobs.map(j => {
+    let wait;
+    if (j.wait_seconds != null) wait = j.wait_seconds + ' 秒后开放';
+    else if (j.state === 'QUEUED' || j.state === 'COPYING') wait = '已等 ' + (j.waited_so_far ?? 0) + ' 秒…';
+    else wait = '-';
+    let live;
+    if (j.state === 'OPEN') live = '剩 ' + j.remaining_seconds + ' 秒 · 在途 ' + j.active_downloads;
+    else live = '在途 ' + j.active_downloads + (j.state === 'EXPIRING' ? '（停接新下载，等待结束）' : '');
+    let dl = '-';
+    if (j.state === 'OPEN') {
+      dl = `<form class="dl" onsubmit="event.preventDefault();
+              const r=this.elements.rate.value; window.location.href='/jobs/${j.id}/download?rate='+r;">
+            <input name="rate" type="number" min="0" step="1024" value="0" title="字节/秒，0 为不限">
+            <button type="submit">下载</button></form>`;
+    }
+    const note = j.error ? esc(j.error) :
+      (j.hot_path ? '<code>' + esc(j.hot_path.split('/').pop()) + '</code>' : '');
+    return `<tr>
+      <td><code>${esc(j.id)}</code></td>
+      <td>${esc(j.filename)}<br><span class="hint">${fmt(j.size)} · 开放窗口 ${j.duration}s${j.fault ? ' · 故障注入' : ''}</span></td>
+      <td><span class="badge s-${j.state}">${j.state}</span></td>
+      <td>${wait}</td>
+      <td>${live}</td>
+      <td>${dl}</td>
+      <td>${note}</td></tr>`;
+  }).join('');
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
